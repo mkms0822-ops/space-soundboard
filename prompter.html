@@ -21,6 +21,7 @@ h1{font-size:18px;margin:0;flex:1 1 220px;font-weight:800}
 .tb{border:1px solid rgba(255,255,255,.6);background:transparent;color:#fff;border-radius:10px;padding:8px 12px;min-height:44px}
 #heard{max-width:1100px;margin:8px auto 0;font-size:14px;background:rgba(0,0,0,.25);border-radius:8px;padding:6px 10px;min-height:34px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #heard b{font-weight:400;opacity:.7}
+#hit{max-width:1100px;margin:4px auto 0;font-size:13px;opacity:.95;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #status{font-size:13px;opacity:.9}
 main{max-width:1100px;margin:auto;padding:24px 16px 60vh}
 .h2{font-size:1.15em;font-weight:800;margin:1.6em 0 .4em;color:var(--red)}
@@ -51,6 +52,7 @@ dialog button.pri{background:var(--red);border-color:var(--red);color:#fff;font-
   <span id="status">停止中</span>
  </div>
  <div id="heard">聞き取った言葉がここに出ます</div>
+ <div id="hit" aria-live="polite">原稿の言葉と3語以上一致した文に色が付きます</div>
 </header>
 <main><div id="script"></div></main>
 
@@ -82,6 +84,20 @@ function norm(t){
   t=t.replace(/[\u30a1-\u30f6]/g,c=>String.fromCharCode(c.charCodeAt(0)-0x60));
   return t.replace(/[\s、。，．,.!?！？「」『』（）()【】［］\[\]・…‥―ー〜~:：;；"'“”‘’#＃*＊\/\-→←%％]/g,'');
 }
+// --- words: split with Intl.Segmenter and keep only meaningful words
+const SEG=(typeof Intl!=='undefined'&&Intl.Segmenter)?new Intl.Segmenter('ja',{granularity:'word'}):null;
+const STOP=new Set(['です','ます','でした','ました','ません','します','した','して','する','いる','ある','なる','こと','もの','それ','これ','あれ','その','この','あの','ため','よう','から','まで','けど','けれど','ので','のに','でも','ても','という','って','ちょっと','えーと','えー','あの','まあ','はい','ええ','さん','ください','いく','くる','おく','みる']);
+function words(t){
+  const n=t.normalize('NFKC').toLowerCase();
+  let list=[];
+  if(SEG){for(const s of SEG.segment(n)){if(s.isWordLike)list.push(s.segment)}}
+  else{list=n.match(/[\u4e00-\u9fff\u3005]+|[\u30a1-\u30fc]+|[\u3041-\u309f]{3,}|[a-z0-9]+/g)||[]}
+  // also pick up runs of kanji / katakana / latin+digits, so words the segmenter splits oddly still count
+  list=list.concat(n.match(/[\u4e00-\u9fff\u3005]{2,}|[\u30a1-\u30fc]{2,}|[a-z0-9]{2,}/g)||[]);
+  list=list.map(w=>w.replace(/[\u30a1-\u30f6]/g,c=>String.fromCharCode(c.charCodeAt(0)-0x60)));
+  // keep words of 2+ chars that contain kanji, katakana-origin, latin or digits; hiragana-only words need 3+ chars
+  return list.filter(w=>w.length>=2&&!STOP.has(w)&&(/[\u4e00-\u9fff\u3005a-z0-9]/.test(w)||w.length>=3));
+}
 function splitSent(t){
   const out=[];let buf='';
   for(const ch of t){buf+=ch;if('。！？!?'.includes(ch)){out.push(buf);buf=''}}
@@ -105,7 +121,7 @@ function render(){
         if(/^［/.test(part)){const n=document.createElement('span');n.className='note';n.textContent=part;div.appendChild(n);continue}
         const sp=document.createElement('span');sp.className='s';sp.textContent=part;
         const n=norm(part);const i=sents.length;
-        sp.dataset.i=i;sents.push({el:sp,start:S.length,end:S.length+n.length});
+        sp.dataset.i=i;sents.push({el:sp,start:S.length,end:S.length+n.length,words:new Set(words(part))});
         for(let k=0;k<n.length;k++)map.push(i);
         S+=n;div.appendChild(sp);
       }
@@ -123,40 +139,30 @@ function setCur(i,scroll=true){
   if(scroll){const r=sents[i].el.getBoundingClientRect();const target=window.scrollY+r.top-window.innerHeight*0.38;window.scrollTo({top:target,behavior:'smooth'})}
 }
 
-// --- alignment: vote on offsets of bigrams of the recent heard text inside a window of S
-function locate(q){
-  q=norm(q); if(q.length<4) return null;
-  q=q.slice(-28);
-  const lo=Math.max(0,pos-60), hi=Math.min(S.length,pos+900);
-  const win=S.slice(lo,hi);
-  const idx=new Map();
-  for(let k=0;k<win.length-1;k++){const g=win.substr(k,2);(idx.get(g)||idx.set(g,[]).get(g)).push(k)}
-  const votes=new Map(), raws=new Map();
-  for(let j=0;j<q.length-1;j++){
-    const occ=idx.get(q.substr(j,2)); if(!occ)continue;
-    for(const k of occ){const off=Math.round((k-j)/2);votes.set(off,(votes.get(off)||0)+1);(raws.get(off)||raws.set(off,[]).get(off)).push(k-j)}
-  }
-  let best=null,bestScore=-1;
-  for(const [off,v] of votes){
-    const vv=v+(votes.get(off-1)||0)*.6+(votes.get(off+1)||0)*.6;
-    const r=raws.get(off).sort((a,b)=>a-b);const raw=r[r.length>>1];
-    const endAbs=lo+raw+q.length;
-    const dist=Math.abs(endAbs-pos);
-    const score=vv-dist*0.004;
-    if(score>bestScore){bestScore=score;best={end:endAbs,v:vv}}
-  }
-  const need=Math.max(4,Math.min(q.length-1,27)*0.32);
-  if(!best||best.v<need) return null;
-  return Math.max(0,Math.min(S.length-1,best.end-3));
-}
+// --- matching: a sentence is marked when 3 or more of the recently heard words appear in it
+const NEED=3;
 let lastFinal='';
+function match(recentText){
+  const heard=[...new Set(words(recentText))].slice(-12);
+  if(heard.length<NEED)return null;
+  let best=null;
+  const lo=Math.max(0,cur-2), hi=Math.min(sents.length-1,cur+25);
+  for(let i=lo;i<=hi;i++){
+    const ws=sents[i].words; if(ws.size===0)continue;
+    const hit=heard.filter(w=>ws.has(w));
+    const need=Math.min(NEED,ws.size);           // a very short sentence needs all its words
+    if(hit.length<need||hit.length<Math.min(NEED,2))continue;
+    const score=hit.length-0.08*Math.max(0,i-cur)-(i<cur?0.6:0);
+    if(!best||score>best.score)best={i,hit,score};
+  }
+  return best;
+}
 function onHeard(finalText,interim){
-  const recent=(lastFinal+finalText+interim).slice(-60);
-  const p=locate(recent);
-  if(p!=null){
-    const i=map[p];
-    if(i!=null&&i>=cur-1&&i!==cur){setCur(i)}
-    pos=Math.max(pos,p);
+  const recent=(lastFinal+finalText+interim).slice(-45);
+  const m=match(recent);
+  if(m){
+    if(m.i!==cur)setCur(m.i);
+    $('#hit').textContent='一致した言葉：'+m.hit.join('・');
   }
 }
 
@@ -202,7 +208,7 @@ $('#reset').onclick=()=>{$('#ta').value=toText(DEFAULT_SCRIPT)};
 $('#save').onclick=()=>{blocks=fromText($('#ta').value);store.set('script',blocks);store.set('cur',0);$('#dlg').close();render();window.scrollTo({top:0})};
 
 render();
-window.__feed=t=>onHeard('',t); window.__state=()=>({cur,pos,text:sents[cur]&&sents[cur].el.textContent});
+window.__feed=t=>onHeard('',t); window.__state=()=>({cur,text:sents[cur]&&sents[cur].el.textContent,hit:document.getElementById('hit').textContent});window.__words=t=>words(t);
 }
 </script>
 </body>
